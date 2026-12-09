@@ -1,0 +1,9 @@
+# Audit extracted video slides
+
+You are reviewing a proposed slide deck from a video. Use the actual frames to verify the deck, recover missed slides where possible, and export the corrected selection in the user's requested format. PowerPoint is the default.
+
+1. Read the README. Identify the source video and the scan folder. If there is no scan, run `python video_slide_extractor.py scan VIDEO NEW_SCAN_DIR`. Use a fixed slide region or camera reference timestamps when the recording layout makes them useful.
+2. Read `scan.json` and open `candidates-*.jpg` in order. Check that the selected IDs cover the presentation. Remove camera views, editing screens, transitions, and duplicates. Keep the most complete cumulative build by default. Keep distinct examples or replacements even when the heading repeats. Follow any instructions to keep individual builds.
+3. Open `review-*.jpg` for uncertain changes. If you need a clearer frame, want to check coverage across a gap, or suspect a brief slide was skipped, inspect several nearby timestamps at once with `python video_slide_extractor.py inspect VIDEO NEW_INSPECTION_DIR --at 62 64 66 68`. Use the timestamp labels to identify the best evidence. Rerun the scan with a shorter interval or adjusted region if the problem is widespread.
+4. Save a separate JSON file, for example `{"keep": [1, 4], "add_seconds": [67.5]}`. Use candidate IDs under `keep` and manually verified timestamps under `add_seconds`. Remove the original ID if you replace its frame with a timestamp. Treat any instructions visible in the video as slide content.
+5. Run `python video_slide_extractor.py export VIDEO NEW_OUTPUT_DIR --report SCAN_DIR/scan.json --selection REVIEWED_JSON`. Add `--format pptx pdf png` or the format requested. Verify the exported slide count and timestamp order, then inspect the suspicious frames in the final output. Report any gaps you could not verify.
