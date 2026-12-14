@@ -165,6 +165,93 @@ def sheets(pictures, directory, prefix, columns):
         sheet.save(directory / f"{prefix}-{offset//batch_size+1:02}.jpg", quality=83)
 
 
+def face_detector():
+    """Create the same static Face Mesh detector used by Sniplet."""
+    try:
+        from mediapipe import solutions
+        return solutions.face_mesh.FaceMesh(static_image_mode=True, max_num_faces=2,
+                                            refine_landmarks=True, min_detection_confidence=.6)
+    except (ImportError, AttributeError) as error:
+        raise RuntimeError("Face review requires MediaPipe 0.10.21 and protobuf 4.x.") from error
+
+
+def face_landmarks(frame, detector):
+    faces = detector.process(frame).multi_face_landmarks or []
+    return [np.array([(point.x, point.y) for point in face.landmark]) for face in faces]
+
+
+def central_face(points):
+    width, height = np.ptp(points, axis=0)
+    x, y = points.mean(axis=0)
+    return .25 <= x <= .75 and .20 <= y <= .80 and width >= .12 and height >= .15
+
+
+def face_position(frame, detector):
+    """Flag large central faces. Portraits on slides can also match."""
+    faces = face_landmarks(frame, detector)
+    if any(central_face(points) for points in faces):
+        return "large central face"
+    return "small or off-center face" if faces else "no detected face"
+
+
+def camera_motion(frames, detector):
+    """Look for articulation in a continuous shot of a single central face."""
+    if len(frames) < 5:
+        return "too few frames"
+    width = frames[0].shape[1]
+    height = frames[0].shape[0]
+    centers, openings = [], []
+    previous = None
+    for frame in frames:
+        pixels = frame.astype(np.int16)
+        if previous is not None and compare(previous, pixels, tolerance=32) > 24:
+            return "shot changes"
+        previous = pixels
+        faces = face_landmarks(frame, detector)
+        if len(faces) > 1:
+            return "multiple faces, keep"
+        if not faces or not central_face(faces[0]):
+            return "no continuous central face"
+        points = faces[0] * [width, height]
+        eye_distance = np.linalg.norm(points[33] - points[263])
+        if eye_distance < 1:
+            return "unreliable landmarks"
+        centers.append(faces[0][1])
+        openings.append(np.linalg.norm(points[13] - points[14]) / eye_distance)
+    if np.max(np.ptp(centers, axis=0)) > .10:
+        return "face position changes"
+    return "central face articulates" if np.ptp(openings) >= .075 else "central face mostly still"
+
+
+def motion_frames(video, seconds, start, region):
+    """Read five frames ending near the candidate, within its detected hold."""
+    if seconds - start < 1:
+        return []
+    size = thumbnail_size(region)
+    width, height = size
+    filters = f"{crop_filter(region)},scale={width}:{height},fps=5"
+    data = subprocess.check_output(ffmpeg("-ss", seconds - 1, "-threads", 2, "-noautorotate",
+                                          "-i", video, "-map", "0:v:0", "-vf", filters,
+                                          "-frames:v", 5, "-pix_fmt", "rgb24", "-threads", 1,
+                                          "-f", "rawvideo", "-"))
+    return np.frombuffer(data, np.uint8).reshape(-1, height, width, 3)
+
+
+def center_motion_percent(frames):
+    """Measure sustained changes in the image interior, away from presenter tiles."""
+    if len(frames) < 5:
+        return None
+    height, width = frames[0].shape[:2]
+    center = frames[:, round(.18 * height):round(.83 * height),
+                    round(.20 * width):round(.80 * width)].astype(np.int16)
+    if not center.size:
+        return None
+    changes = np.max(np.abs(np.diff(center, axis=0)), axis=-1) > 8
+    fractions = sorted(changes.mean(axis=(1, 2)))
+    # Use the lower median so a one-frame flash cannot supply enough pairs.
+    return 100 * float(fractions[(len(fractions) - 1) // 2])
+
+
 def read_json(path):
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
@@ -182,6 +269,43 @@ def scan(args, info, folder):
         raise ValueError("Check the analysis range, sample interval, minimum hold, and camera timestamps.")
     size = thumbnail_size(region)
     frames, candidates, keep, threshold = detect(args, region, end, size)
+    if args.review_pixel_motion or args.exclude_camera_by_pixels:
+        selected_ids = set(keep)
+        excluded = set()
+        for candidate in candidates:
+            if candidate["id"] not in selected_ids:
+                continue
+            try:
+                nearby = motion_frames(args.video, candidate["seconds"],
+                                       candidate["start_seconds"], (0, 0, width, height))
+                percent = center_motion_percent(nearby)
+            except (subprocess.CalledProcessError, ValueError):
+                percent = None
+            candidate["center_motion_percent"] = percent
+            if args.exclude_camera_by_pixels and percent is not None and percent >= 1:
+                candidate["excluded_by_pixel_motion"] = True
+                excluded.add(candidate["id"])
+        keep = [identifier for identifier in keep if identifier not in excluded]
+    if args.review_faces or args.exclude_live_camera:
+        selected_ids = set(keep)
+        excluded = set()
+        full_frame = (0, 0, width, height)
+        with face_detector() as detector:
+            for candidate in candidates:
+                if candidate["id"] in selected_ids:
+                    candidate["face_position"] = face_position(frames[candidate["sample"]], detector)
+                    if candidate["face_position"] == "large central face":
+                        try:
+                            nearby = motion_frames(args.video, candidate["seconds"],
+                                                   candidate["start_seconds"], full_frame)
+                            result = camera_motion(nearby, detector)
+                        except (subprocess.CalledProcessError, ValueError):
+                            result = "frame read failed"
+                        candidate["face_motion"] = result
+                        if args.exclude_live_camera and result == "central face articulates":
+                            candidate["excluded_as_live_camera"] = True
+                            excluded.add(candidate["id"])
+        keep = [identifier for identifier in keep if identifier not in excluded]
     folder.mkdir()
     manifest = {"source": args.video.name, "source_bytes": args.video.stat().st_size,
                 "duration": duration, "region": region, "sample_seconds": args.step,
@@ -194,6 +318,14 @@ def scan(args, info, folder):
     for row in candidates:
         identifier = row["id"]
         label = f'{identifier} | {row["seconds"]:g}s' + (" | selected" if identifier in kept else "")
+        if row.get("excluded_as_live_camera") or row.get("excluded_by_pixel_motion"):
+            label += " | camera excluded"
+        elif (row.get("center_motion_percent") or 0) >= 1:
+            label += " | moving center"
+        elif row.get("face_motion") == "central face articulates":
+            label += " | live face"
+        elif row.get("face_position") == "large central face":
+            label += " | check face"
         preview = Image.fromarray(frames[row["sample"]])
         previews.append((preview, label))
         if row["review"]:
@@ -279,6 +411,14 @@ def main():
             command.add_argument("--region", nargs=4, type=int, metavar=("LEFT", "TOP", "RIGHT", "BOTTOM"))
             command.add_argument("--ignore-lower-corners", action="store_true")
             command.add_argument("--keep-builds", action="store_true")
+            command.add_argument("--review-faces", action="store_true",
+                                 help="review face position and motion without changing the slide selection")
+            command.add_argument("--exclude-live-camera", action="store_true",
+                                 help="exclude shots with one articulating central face; review the audit")
+            command.add_argument("--review-pixel-motion", action="store_true",
+                                 help="measure movement away from the screen edges without changing selection")
+            command.add_argument("--exclude-camera-by-pixels", action="store_true",
+                                 help="exclude sustained motion in the screen center; calibrated on lecture recordings")
         if name in ("run", "export"):
             command.add_argument("--format", nargs="+", choices=("pptx", "pdf", "png"), default=["pptx"])
         if name == "export":
